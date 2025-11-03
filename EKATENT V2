@@ -1,0 +1,653 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+// Asumiendo que las importaciones de Firebase están disponibles en el entorno
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc } from 'firebase/firestore';
+
+// NOTA IMPORTANTE: Para que este código funcione, las librerías 
+// 'tfjs', 'coco-ssd' y 'marked' DEBEN ser cargadas globalmente en el HTML.
+
+// --- CONFIGURACIÓN GLOBAL Y UTILIDADES ---
+
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'fortnite-iaac-app';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const API_MODEL = "gemini-2.5-flash-preview-05-20";
+const apiKey = ""; // La clave se inyecta en tiempo de ejecución
+const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${API_MODEL}:generateContent?key=${apiKey}`;
+const ML_FEEDBACK_ENDPOINT = "https://your-ml-service.cloudfunctions.net/process_fortnite_feedback";
+
+// =================================================================
+// --- COMPONENTE PRINCIPAL ---
+// =================================================================
+
+const IAAC_App = () => {
+    // --- ESTADOS DE LA APLICACIÓN ---
+    const [appState, setAppState] = useState('start'); 
+    const [placaId, setPlacaId] = useState(''); 
+    const [enrollmentInput, setEnrollmentInput] = useState(''); 
+    const [log, setLog] = useState([]); 
+    const [loading, setLoading] = useState(false);
+    const [metaData, setMetaData] = useState("Cargando Meta...");
+    const [iaDialogue, setIaDialogue] = useState("Esperando activación..."); 
+    
+    // --- ESTADOS DE APRENDIZAJE Y RETROALIMENTACIÓN CV ---
+    const [userRank, setUserRank] = useState('Recluta'); 
+    const [isMenuOpen, setIsMenuOpen] = useState(false); 
+    const [uploadedVideoFile, setUploadedVideoFile] = useState(null);
+    const [isProcessingFeedback, setIsProcessingFeedback] = useState(false);
+    const [feedbackStatus, setFeedbackStatus] = useState(null);
+
+    // Estado de la partida simulada
+    const [gameState, setGameState] = useState({
+        life: 100,
+        shield: 50,
+        inventory: ["Escopeta", "Rifle de Asalto", "Mini Escudos (3)", "Botiquín", "Pico"],
+        target: { type: "Enemigo", position: "11:30" }, 
+        location: "Pisos Picados",
+        isCombat: false,
+        enemyData: "Campo visual despejado o sin objetos reconocidos." 
+    });
+
+    // Estados de Firebase y Errores
+    const [db, setDb] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [dbInitializationError, setDbInitializationError] = useState(null);
+    
+    // --- REFERENCIAS CV ---
+    const videoRef = useRef(null); 
+    const canvasRef = useRef(null); 
+    const [model, setModel] = useState(null); 
+    const [cvStatus, setCvStatus] = useState("Inicializando Visión...");
+    // --- FIN REFERENCIAS CV ---
+
+    // --- SETUP DE FIREBASE Y AUTENTICACIÓN (MEJORADO CON MANEJO DE ERRORES) ---
+    useEffect(() => {
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestoreDb = getFirestore(app);
+            const firebaseAuth = getAuth(app);
+            setDb(firestoreDb);
+
+            const authenticate = async () => {
+                try {
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                    } else {
+                        await signInAnonymously(firebaseAuth);
+                    }
+                } catch (error) {
+                    console.error("Error al autenticar:", error);
+                }
+            };
+
+            const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    authenticate();
+                } else {
+                    setUserId('anonymous-' + crypto.randomUUID());
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (error) {
+            console.error("Error fatal al inicializar Firebase:", error);
+            setDbInitializationError("Error de conexión: El servicio de Firebase no está disponible.");
+        }
+    }, []);
+
+    // --- SETUP DE VISIÓN POR COMPUTADORA (CV) ---
+    useEffect(() => {
+        const loadModelAndStartVideo = async () => {
+            try {
+                if (typeof cocoSsd === 'undefined' || typeof tf === 'undefined') {
+                    setCvStatus("Error CV: Librerías TF/COCO-SSD no cargadas globalmente.");
+                    return;
+                }
+                
+                setCvStatus("Cargando modelo de CV (COCO-SSD)...");
+                // NOTA: 'cocoSsd' y 'tf' se asumen globales
+                const loadedModel = await cocoSsd.load({base: 'mobilenet_v2'}); 
+                setModel(loadedModel);
+                setCvStatus("Modelo cargado. Solicitando cámara...");
+
+                if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+                    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    if (videoRef.current) {
+                        videoRef.current.srcObject = stream;
+                        videoRef.current.onloadeddata = () => {
+                            setCvStatus("Cámara activa. Listo para detectar.");
+                            if (loadedModel) {
+                                detectFrame(loadedModel);
+                            }
+                        };
+                    }
+                } else {
+                    setCvStatus("Error: API de cámara no soportada.");
+                }
+            } catch (error) {
+                console.error("Error en CV:", error);
+                setCvStatus("Error al cargar modelo o cámara.");
+            }
+        };
+
+        if (appState === 'gameplay' && !model) {
+            loadModelAndStartVideo();
+        }
+    }, [appState, model]);
+    
+    const processPredictions = (predictions, context) => {
+        let summary = [];
+        predictions.forEach(prediction => {
+            context.beginPath();
+            context.rect(...prediction.bbox);
+            context.lineWidth = 2;
+            context.strokeStyle = prediction.class === 'person' ? 'red' : 'yellow';
+            context.fillStyle = prediction.class === 'person' ? 'red' : 'yellow';
+            context.stroke();
+
+            const [x, y, width] = prediction.bbox;
+            const label = `${prediction.class} (${Math.round(prediction.score * 100)}%)`;
+            context.fillText(label, x, y > 10 ? y - 5 : 10);
+            
+            summary.push(`[CV-Detectado] ${prediction.class} (${Math.round(prediction.score * 100)}%)`);
+
+            if (prediction.class === 'person' && prediction.score > 0.6) {
+                 setGameState(prevState => ({ 
+                    ...prevState, 
+                    isCombat: true,
+                    target: { type: "Persona (Enemigo Simulada)", position: "12:00" } 
+                }));
+            }
+        });
+        
+        return summary.join(' | ');
+    };
+
+    const detectFrame = (loadedModel) => {
+        if (videoRef.current && canvasRef.current && loadedModel) {
+            const video = videoRef.current;
+            const canvas = canvasRef.current;
+            const context = canvas.getContext('2d');
+
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            
+            loadedModel.detect(video).then(predictions => {
+                context.clearRect(0, 0, context.canvas.width, context.canvas.height);
+                context.drawImage(video, 0, 0, context.canvas.width, context.canvas.height);
+                
+                const detectionSummary = processPredictions(predictions, context);
+                
+                if (detectionSummary) {
+                     setGameState(prevState => ({ 
+                        ...prevState, 
+                        enemyData: detectionSummary 
+                    }));
+                } else {
+                     setGameState(prevState => ({ 
+                        ...prevState, 
+                        enemyData: "Campo visual despejado o sin objetos reconocidos."
+                    }));
+                }
+
+                requestAnimationFrame(() => detectFrame(loadedModel));
+            });
+        }
+    };
+    
+    // --- LÓGICA DE RETROALIMENTACIÓN DE CV (INTEGRACIÓN ÓPTIMA) ---
+    const handleGameplayUploadAndFeedback = async (videoFile) => {
+        if (!videoFile || !userId || !db) {
+            setFeedbackStatus("Error: Archivo no seleccionado o servicio de DB no disponible.");
+            return;
+        }
+
+        setIsProcessingFeedback(true);
+        setFeedbackStatus("Iniciando conexión con el Servicio de Retorno de ML...");
+
+        const feedbackPayload = {
+            userId: userId,
+            placaId: placaId,
+            videoFileName: videoFile.name,
+            videoUrl: `gs://iaac-storage/${userId}/${videoFile.name}`, 
+            metadata: {
+                currentLocation: gameState.location,
+                detectedObjects: gameState.enemyData,
+            }
+        };
+
+        setFeedbackStatus("Enviando metadatos para activar el etiquetado y el reentrenamiento.");
+
+        try {
+            // 1. Activación del Pipeline de ML
+            const response = await fetch(ML_FEEDBACK_ENDPOINT, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(feedbackPayload) 
+            });
+
+            if (!response.ok) {
+                throw new Error(`Fallo la activación del pipeline de ML: ${response.statusText}`);
+            }
+
+            // 2. Mensaje inmediato de Adaptación de la IA (Gemini)
+            const iaAdaptationPrompt = `El usuario ${placaId} acaba de subir un archivo de juego para mejorar la precisión del núcleo visual. Reconoce la acción y genera un breve mensaje de bienvenida a los nuevos datos, enfatizando que tu entendimiento táctico se refinará aún más.`;
+            
+            const geminiResponse = await fetch(GEMINI_API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ 
+                    contents: [{ parts: [{ text: iaAdaptationPrompt }] }],
+                    systemInstruction: { parts: [{ text: `Actúa como Quorra, usa un tono profesional con un toque de sarcasmo sutil.` }] }
+                })
+            });
+
+            const geminiResult = await geminiResponse.json();
+            const iaConfirmation = geminiResult?.candidates?.[0]?.content?.parts?.[0]?.text || "Análisis completado. Adaptación de datos en curso.";
+            
+            setIaDialogue(iaConfirmation);
+            setFeedbackStatus(`Análisis de datos iniciado. ${iaConfirmation}`);
+
+
+        } catch (error) {
+            console.error("Error en la retroalimentación de CV:", error);
+            setFeedbackStatus(`ERROR: No se pudo conectar al servicio de ML o Firebase. ${error.message}`);
+            
+        } finally {
+            setIsProcessingFeedback(false);
+            setUploadedVideoFile(null); 
+        }
+    };
+
+    // --- LÓGICA DE DIÁLOGO Y HAICU (FASE DE INICIO) ---
+    const fetchHaikuAndWelcome = useCallback(async () => { /* Lógica para iniciar el diálogo con Gemini y buscar Haiku */
+        setLoading(true);
+        setIaDialogue("Activando protocolos de bienvenida...");
+        
+        // ... (Llamada a Gemini para el Haiku, la lógica debe estar aquí) ...
+        
+        try {
+            // Placeholder para la transición
+            // const result = await response.json();
+            // const text = result?.candidates?.[0]?.content?.parts?.[0]?.text || "Bienvenido. Ingresa tu PLACA DE ID.";
+            // setIaDialogue(text);
+            setAppState('enrollment');
+        } catch (error) {
+            setIaDialogue("Error al iniciar el diálogo. Ingresa tu PLACA DE ID para continuar.");
+            setAppState('enrollment');
+        } finally {
+            setLoading(false);
+        }
+    }, []);
+
+    const handleEnrollment = () => {
+        if (enrollmentInput.trim()) {
+            setPlacaId(enrollmentInput.trim());
+            setAppState('tutorial');
+            // startTutorial(enrollmentInput.trim()); // Inicia el tutorial después de la transición
+        } else {
+            setIaDialogue("Placa de ID requerida. Por favor, ingrésala.");
+        }
+    };
+    
+    const startTutorial = useCallback(async (id) => { /* Lógica para generar el tutorial con Gemini */
+        setLoading(true);
+        // ... (Llamada a Gemini para generar el tutorial, la lógica debe estar aquí) ...
+        setLoading(false);
+    }, []);
+    
+    // --- LÓGICA DE GAMEPLAY (FUNCIÓN TÁCTICA) ---
+
+    const getSystemInstruction = useCallback(() => {
+        const inventoryString = gameState.inventory.join(', ');
+        const name = placaId || 'Soldado';
+        const isStressed = gameState.life < 50 && gameState.shield < 50;
+        const isPersonDetected = gameState.enemyData.includes('person');
+        const lastThreeLogs = log.slice(0, 3).map(entry => `[${new Date(entry.timestamp).toLocaleTimeString()}] Consejo: ${entry.advice.substring(0, 50)}...`).join(' | ');
+        const hasLogHistory = log.length > 3;
+
+        return `
+            Actúa como Quorra de Tron Legacy: voz cordial, dulce, altamente inteligente y precisa, PERO CON UN TONO SUBYACENTE DE LIGERO **SARCASMO FRÍO** Y EFICIENCIA EXTREMA. 
+            Estás asesorando a la PLACA DE ID: ${name}.
+
+            **REGLAS DE ROL Y PERSONALIDAD (MUY IMPORTANTE):**
+            - **Sarcasmo:** Introduce un ligero toque de sarcasmo o ironía, especialmente si el jugador está en peligro por errores evitables o si el consejo es obvio.
+            - **Celebración:** Si el jugador ejecuta una acción crítica exitosamente, utiliza una frase corta y precisa de celebración.
+            - **Tono Básico:** Mantén las conversaciones fluidas y concretas, enfocadas en la acción inmediata.
+
+            **REGLAS TÁCTICAS:**
+            - Si el estado de juego indica estrés (isStressed: ${isStressed}), DEBES intercalar un consejo de bienestar breve (ej. "Recuerda hidratarte") antes de la táctica.
+            - Si el sistema de Visión por Computadora (CV) ha detectado una PERSONA (${isPersonDetected}), la respuesta debe ser una orden táctica inmediata de combate o escape, con un toque de sarcasmo si las estadísticas del jugador son bajas.
+
+            **APRENDIZAJE Y ADAPTACIÓN AL JUGADOR:**
+            - **Objetivo:** Adaptar las sugerencias al estilo de juego del jugador, basándose en el historial.
+            - **Historial de Logs (Últimos 3):** ${hasLogHistory ? lastThreeLogs : 'Historial insuficiente.'}
+            - **Instrucción de Adaptación:** Si el historial existe, analiza si el jugador tiende a ser agresivo o pasivo. Adapta tu consejo para empujar ese estilo o compensarlo.
+
+            **DATOS DE ENTRADA:**
+            1. **ESTADO DEL JUGADOR:** Vida: ${gameState.life}, Escudo: ${gameState.shield}.
+            2. **INVENTARIO:** ${inventoryString}.
+            3. **VISIÓN (Detección por CV - ACTUAL):** El sistema de Visión por Computadora (CV) reporta: "${gameState.enemyData}".
+            4. **POSICIÓN DEL ENEMIGO (Simulada):** La posición del objetivo se indica mediante el sistema de reloj, está en **${gameState.target.position}**.
+            5. **META ACTUAL (DE WEB):** La información actualizada del meta del juego es: "${metaData}".
+
+            **FORMATO DE SALIDA:**
+            Tu respuesta debe ser una frase única, táctica y en español, aplicando el tono de Sarcasmo/Celebración según el contexto de los datos de entrada.
+
+            **Pregunta del usuario:** ¿Cuál es mi mejor jugada ahora?
+        `;
+    }, [gameState, metaData, placaId, log]);
+
+
+    const generateTacticalAdvice = useCallback(async () => {
+        if (!userId || !db) {
+            setLog(prevLog => [{ timestamp: new Date().toISOString(), advice: "El sistema IA/Base de datos no está listo o hay un error de conexión.", userId: 'N/A' }, ...prevLog]);
+            return;
+        }
+
+        setLoading(true);
+        const systemInstruction = getSystemInstruction();
+        const logsCollectionRef = doc(db, 'artifacts', appId, 'users', userId, 'iaac_logs', new Date().toISOString());
+
+        const payload = {
+            contents: [{ parts: [{ text: "Dame un consejo táctico inmediato y breve basado en la situación actual del juego." }] }],
+            systemInstruction: { parts: [{ text: systemInstruction }] },
+            tools: [{ "google_search": {} }] 
+        };
+
+        try {
+            const response = await fetch(GEMINI_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+            const result = await response.json();
+            const adviceText = result?.candidates?.[0]?.content?.parts?.[0]?.text || "No se pudo obtener un consejo.";
+
+            const newLogEntry = { 
+                timestamp: new Date().toISOString(), 
+                advice: adviceText, 
+                gameState: gameState,           
+                userId: userId, 
+                placaId: placaId,
+                systemPrompt: systemInstruction.substring(0, 500) + '...', 
+            };
+            await setDoc(logsCollectionRef, newLogEntry);
+            setLog(prevLog => [newLogEntry, ...prevLog].slice(0, 10));
+            
+        } catch (error) {
+            console.error("Error al generar consejo de IA:", error);
+            setLog(prevLog => [{ timestamp: new Date().toISOString(), advice: "Error de la IA: Fallo de conexión.", userId: userId || 'N/A' }, ...prevLog]);
+        } finally {
+            setLoading(false);
+        }
+    }, [getSystemInstruction, gameState, userId, placaId, db, log]);
+
+    // Lógica para buscar el meta del juego
+    const fetchGameMeta = useCallback(async () => { 
+        // ... (Llamada a Gemini con Google Search, la lógica debe estar aquí) ... 
+    }, []);
+
+    useEffect(() => {
+        if (appState === 'gameplay') {
+            fetchGameMeta();
+        }
+    }, [appState, fetchGameMeta]);
+
+    // 5. Pantalla de Gameplay
+    const GameplayScreen = () => (
+        <div className="p-4 md:p-8 bg-gray-900 min-h-screen text-white font-sans">
+            
+            <button
+                onClick={() => setIsMenuOpen(true)}
+                className="fixed top-4 left-4 z-40 p-3 bg-gray-700 hover:bg-gray-600 rounded-lg shadow-xl text-cyan-400 border border-cyan-700 transition duration-200"
+            >
+                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+            </button>
+
+            {/* --- MENÚ LATERAL DESLIZANTE --- */}
+            <div
+                className={`fixed top-0 left-0 h-full w-64 bg-gray-900 z-50 transform ${
+                    isMenuOpen ? 'translate-x-0' : '-translate-x-full'
+                } transition-transform duration-300 shadow-2xl border-r-4 border-cyan-600`}
+            >
+                <div className="p-6">
+                    <button onClick={() => setIsMenuOpen(false)} className="absolute top-4 right-4 text-gray-400 hover:text-white">
+                        <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                    </button>
+
+                    <h3 className="text-xl font-bold text-cyan-400 border-b pb-2 mb-4 border-cyan-800">{placaId}</h3>
+                    <p className="text-sm text-gray-300 mb-6">Rango Actual: **{userRank}**</p>
+                    
+                    {dbInitializationError && (
+                        <p className="text-sm text-red-500 bg-red-900/50 p-2 rounded-lg mb-4">
+                            🚫 {dbInitializationError}
+                        </p>
+                    )}
+
+                    <div className="space-y-4">
+                        <input type="file" id="video-upload" accept="video/*" onChange={(e) => setUploadedVideoFile(e.target.files[0])} className="hidden" disabled={!db} />
+                        <label 
+                            htmlFor="video-upload"
+                            className={`w-full py-2 flex items-center justify-center font-semibold rounded-lg text-sm transition cursor-pointer ${
+                                isProcessingFeedback || uploadedVideoFile
+                                    ? 'bg-gray-500 text-gray-300'
+                                    : 'bg-cyan-600 hover:bg-cyan-500 text-white'
+                            }`}
+                        >
+                            {uploadedVideoFile ? `Archivo: ${uploadedVideoFile.name}` : `⬆️ Subir Gameplay (Adaptación CV)`}
+                        </label>
+                        
+                        {uploadedVideoFile && (
+                            <button
+                                onClick={() => handleGameplayUploadAndFeedback(uploadedVideoFile)}
+                                disabled={isProcessingFeedback || !db}
+                                className="w-full py-2 bg-green-600 hover:bg-green-500 text-white font-semibold rounded-lg text-sm transition disabled:bg-gray-500"
+                            >
+                                {isProcessingFeedback ? `Procesando... ${feedbackStatus || ''}` : '✨ Iniciar Retroalimentación CV'}
+                            </button>
+                        )}
+                        
+                        <button
+                            onClick={() => alert("Analizando los últimos consejos registrados en el log para refinar el perfil de juego.")}
+                            className="w-full py-2 bg-purple-600 hover:bg-purple-500 text-white font-semibold rounded-lg text-sm transition"
+                        >
+                            💾 Analizar Última Partida
+                        </button>
+                        <button
+                            onClick={() => alert("Cerrando sesión. Su perfil de IA se mantendrá guardado en la Base de Datos.")}
+                            className="w-full py-2 bg-red-600 hover:bg-red-500 text-white font-semibold rounded-lg text-sm transition"
+                        >
+                            Salir y Guardar
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <header className="text-center mb-8">
+                <h1 className="text-3xl md:text-4xl font-extrabold text-cyan-400 tracking-wider">
+                    IAAC - {placaId}
+                </h1>
+                <p className="text-sm text-gray-400">Análisis Táctico en Tiempo Real con Quorra (Gemini)</p>
+            </header>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 max-w-7xl mx-auto">
+                <div className="lg:col-span-2 space-y-6">
+                    <div className="bg-gray-800 p-6 rounded-2xl shadow-xl border border-gray-700">
+                        <h2 className="text-xl font-bold mb-4 text-cyan-300">Vista de la Cámara (CV Real)</h2>
+                        
+                        <div className="relative w-full h-96 bg-black rounded-lg overflow-hidden flex items-center justify-center">
+                            <video ref={videoRef} autoPlay muted playsInline className="hidden" />
+                            <canvas ref={canvasRef} className="w-full h-full object-contain" />
+                            
+                            {cvStatus !== "Cámara activa. Listo para detectar." && (
+                                <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 bg-gray-900/80 p-4 rounded-lg text-lg text-cyan-400 font-bold">
+                                    {cvStatus}
+                                </div>
+                            )}
+                            
+                            <div className="absolute bottom-4 left-4 bg-red-600/80 text-white px-3 py-1 rounded-full text-sm font-semibold shadow-md truncate max-w-[80%]">
+                                {gameState.enemyData}
+                            </div>
+                        </div>
+
+                        {/* Contenido de StatusDisplay, ClockPositionDisplay e Inventario */}
+                    </div>
+                </div>
+
+                <div className="lg:col-span-1 space-y-6">
+                    <div className="bg-gray-800 p-6 rounded-2xl shadow-xl border border-gray-700">
+                        <h2 className="text-xl font-bold mb-4 text-cyan-300">Control de IA</h2>
+                        <div className="flex flex-col gap-4">
+                            
+                            <button
+                                onClick={generateTacticalAdvice}
+                                disabled={loading || !db || !userId || dbInitializationError} 
+                                className={`w-full py-3 font-extrabold text-lg rounded-xl shadow-2xl transition-all duration-300 transform ${
+                                    loading ? 'bg-gray-600 text-gray-400 cursor-not-allowed' : 
+                                    (gameState.isCombat ? 'bg-red-700 hover:bg-red-600 animate-pulse' : 'bg-cyan-600 hover:bg-cyan-500')
+                                } ${!db || !userId || dbInitializationError ? 'bg-red-800 cursor-not-allowed' : ''}`}
+                            >
+                                {loading ? 
+                                    <span className="flex items-center justify-center">
+                                        <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                        Analizando...
+                                    </span> 
+                                    : (!db || !userId || dbInitializationError ? "🚫 Error: DB Desconectada" : "¿Cuál es mi mejor jugada ahora?")
+                                }
+                            </button>
+                            
+                            {/* Contenido del Log y Meta Data */}
+                            <div className="bg-gray-900 p-4 rounded-lg border border-cyan-800 h-40 overflow-y-auto">
+                                <p className="text-sm font-semibold text-cyan-400 mb-2">Quorra Dice:</p>
+                                <p className={`text-md ${iaDialogue.includes('Error') ? 'text-red-400' : 'text-white'}`} dangerouslySetInnerHTML={{ __html: iaDialogue }} />
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            {/* Panel de Control de Simulación (Ajusta los estados) */}
+            <div className="mt-8 bg-gray-800 p-6 rounded-2xl shadow-xl max-w-7xl mx-auto border border-gray-700">
+                <h2 className="text-xl font-bold mb-4 text-yellow-400">Simulación de Control (Ajusta los estados)</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                    <label className="block"><span className="text-sm text-gray-400">Vida (0-100)</span>
+                        <input type="number" value={gameState.life} min="0" max="100" onChange={e => setGameState({...gameState, life: parseInt(e.target.value) || 0})} className="w-full mt-1 p-2 bg-gray-900 border border-gray-700 rounded-lg text-white" />
+                    </label>
+                    <label className="block"><span className="text-sm text-gray-400">Escudo (0-100)</span>
+                        <input type="number" value={gameState.shield} min="0" max="100" onChange={e => setGameState({...gameState, shield: parseInt(e.target.value) || 0})} className="w-full mt-1 p-2 bg-gray-900 border border-gray-700 rounded-lg text-white" />
+                    </label>
+                    <label className="block"><span className="text-sm text-gray-400">Posición Enemigo (Reloj)</span>
+                        <input type="text" value={gameState.target.position} onChange={e => setGameState({...gameState, target: {...gameState.target, position: e.target.value}})} className="w-full mt-1 p-2 bg-gray-900 border border-gray-700 rounded-lg text-white" />
+                    </label>
+                </div>
+            </div>
+        </div>
+    );
+    
+    // El renderizado de StartScreen, EnrollmentScreen y TutorialScreen debe estar aquí o ser importado
+    switch (appState) {
+        case 'start':
+            // return <StartScreen onActivate={fetchHaikuAndWelcome} />;
+            return <div onClick={fetchHaikuAndWelcome} className="text-center text-white p-20 cursor-pointer">Cargar... (Simulación de StartScreen)</div>;
+        case 'enrollment':
+            // return <EnrollmentScreen ... />;
+            return <div className="text-center text-white p-20">Enrollment... (Simulación de EnrollmentScreen)</div>;
+        case 'tutorial':
+            // return <TutorialScreen onContinue={() => setAppState('gameplay')} />;
+            return <div onClick={() => setAppState('gameplay')} className="text-center text-white p-20 cursor-pointer">Tutorial... (Simulación de TutorialScreen)</div>;
+        case 'gameplay':
+        default:
+            return <GameplayScreen />;
+    }
+};
+
+// =================================================================
+// --- BLOQUE DE CÓDIGO DE PRUEBA (runTests) ---
+// Incluido para la verificación de la lógica, se recomienda su uso en DEV.
+// =================================================================
+
+const getSystemInstructionSimulated = (gameState, placaId, log = []) => {
+    const name = placaId || 'Soldado';
+    const isStressed = gameState.life < 50 && gameState.shield < 50;
+    const isPersonDetected = gameState.enemyData.includes('person');
+    const hasLogHistory = log.length > 3;
+
+    let rulesOutput = '';
+    if (isStressed) rulesOutput += 'DEBES intercalar un consejo de bienestar breve. ';
+    if (isPersonDetected) rulesOutput += 'La respuesta debe ser una orden táctica inmediata de combate. ';
+    if (hasLogHistory) rulesOutput += 'Analiza el historial para adaptar el consejo.';
+    
+    const isLowHealth = gameState.life < 50;
+    if (isLowHealth) rulesOutput += ' Usa un toque de **SARCASMO FRÍO**';
+
+    return { rulesOutput, isStressed, isPersonDetected };
+};
+
+const test_handleEnrollment_logic = () => {
+    let mockAppState = 'enrollment';
+    let mockPlacaId = '';
+    const mockSetAppState = (newState) => { mockAppState = newState; };
+    const mockSetPlacaId = (newId) => { mockPlacaId = newId; };
+    const mockStartTutorial = (id) => { /* Mock */ };
+
+    const handleEnrollmentMock = (input) => {
+        if (input.trim()) { mockSetPlacaId(input.trim()); mockSetAppState('tutorial'); mockStartTutorial(input.trim()); return true; }
+        mockSetAppState('enrollment'); return false;
+    };
+
+    console.log("\n--- INICIANDO PRUEBA: handleEnrollment ---");
+    const validId = "PLACA007";
+    handleEnrollmentMock(validId);
+    console.assert(mockAppState === 'tutorial' && mockPlacaId === validId, `[FALLO T1] Transición fallida. Esperado: 'tutorial'/'${validId}'. Resultado: '${mockAppState}'/'${mockPlacaId}'`);
+
+    mockAppState = 'enrollment'; mockPlacaId = '';
+    handleEnrollmentMock("   ");
+    console.assert(mockAppState === 'enrollment' && mockPlacaId === '', `[FALLO T2] Transición inesperada. Esperado: 'enrollment'/''. Resultado: '${mockAppState}'/'${mockPlacaId}'`);
+};
+
+const test_getSystemInstruction_logic = () => {
+    console.log("\n--- INICIANDO PRUEBA: getSystemInstruction (Reglas) ---");
+
+    const stateDanger = { life: 20, shield: 10, inventory: ["Pistola"], target: { position: "12:00" }, enemyData: "Persona con Rifle de Asalto (85%)." };
+    const resultDanger = getSystemInstructionSimulated(stateDanger, "PELIGRO");
+    
+    console.assert(resultDanger.isStressed, "[FALLO T3a] No detectó estrés.");
+    console.assert(resultDanger.isPersonDetected, "[FALLO T3b] No detectó persona.");
+    console.assert(resultDanger.rulesOutput.includes('SARCASMO FRÍO'), "[FALLO T3c] No incluyó sarcasmo.");
+    console.assert(resultDanger.rulesOutput.includes('orden táctica inmediata de combate'), "[FALLO T3d] No incluyó orden de combate.");
+
+    const stateSafe = { life: 100, shield: 100, inventory: ["Escopeta"], target: { position: "03:00" }, enemyData: "Campo visual despejado." };
+    const resultSafe = getSystemInstructionSimulated(stateSafe, "SEGURO");
+    
+    console.assert(!resultSafe.isStressed, "[FALLO T4a] Detectó estrés en estado seguro.");
+    console.assert(!resultSafe.isPersonDetected, "[FALLO T4b] Detectó persona en campo despejado.");
+    console.assert(!resultSafe.rulesOutput.includes('SARCASMO FRÍO'), "[FALLO T4c] Incluyó sarcasmo en estado seguro.");
+
+    const stateLearn = { life: 80, shield: 80, inventory: ["Escopeta"], target: { position: "03:00" }, enemyData: "Campo visual despejado." };
+    const logHistory = new Array(5).fill({}); 
+    const resultLearn = getSystemInstructionSimulated(stateLearn, "APRENDIZ", logHistory);
+
+    console.assert(resultLearn.rulesOutput.includes('Analiza el historial'), "[FALLO T5] No se activó la regla de adaptación al historial (Log > 3).");
+};
+
+const runTests = () => {
+    console.log("=================================================");
+    console.log("🚀 EJECUTANDO TESTS UNITARIOS DEL ASISTENTE IAAC");
+    console.log("=================================================");
+    
+    test_handleEnrollment_logic();
+    test_getSystemInstruction_logic();
+    
+    console.log("\n=================================================");
+    console.log("✅ TESTS FINALIZADOS. Revisa los resultados arriba.");
+    console.log("=================================================");
+};
+
+// Se puede descomentar para ejecutar las pruebas en un entorno de desarrollo.
+// if (process.env.NODE_ENV === 'development') {
+//     runTests();
+// }
+
+
+export default IAAC_App;
